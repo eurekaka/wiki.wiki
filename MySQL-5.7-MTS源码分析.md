@@ -145,7 +145,7 @@ slave_worker_exec_job_group --> slave_worker_exec_event(while loop to pop job) -
 class Relay_log_info: public Rpl_info //记录coordinator线程状态
 {
     Slave_worker_array workers; //workers线程数组
-    Slave_committed_queue gaq; //G(roup)A(ssigned)Q(queue)，记录各事务在各worker上的分发状态，每个事务一个entry，entry类型为Slave_job_group
+    Slave_committed_queue gaq; //G(lobal)A(ssigned)Q(queue)，记录各事务在各worker上的分发状态，每个事务一个entry，entry类型为Slave_job_group
     Preallocated_array<Slave_job_item, 8, true> curr_group_da; //d(efferred) a(rray)，当前事务的一些日志event不能确定是否能下发到worker时，放进这个数组里，比如Gtid_log_event, Begin Query event
 }
 
