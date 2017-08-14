@@ -196,5 +196,5 @@ typedef struct st_db_worker_hash_entry
 } db_worker_hash_entry
 ```
 
-## 4. 总结
+## 5. 总结
 5.7实现了基于主机binlog组提交分组信息的并行复制，去除了对于schema的限制，简化了coordinator线程分组逻辑。实际上，slave端的分组也并不完全由master组提交决定，这点从代码中binlog_prepare时获取last_committed而不是ordered_commit时可以看出。
