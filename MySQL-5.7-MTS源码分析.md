@@ -43,7 +43,11 @@ MYSQL_BIN_LOG::ordered_commit --> process_flush_stage_queue --> ha_flush_logs //
 slave端需要binlog组提交的分组信息做并行重放，所以master需要将分组信息存在binlog中，以便slave coordinator线程读取。在binlog中，分组信息通过两个值表征，last_committed值和sequence_number，每一条Gtid_event包含这两个值，在日志中体现为：
 
 ```
-xxx
+[gpadmin@~/workspace/install/data]$ mysqlbinlog master-bin.000002 | grep last_committed
+#170814 11:48:16 server id 1  end_log_pos 259 CRC32 0xb7cf2899 	GTID	last_committed=0	sequence_number=1
+#170814 11:48:22 server id 1  end_log_pos 513 CRC32 0x8bfdd3a0 	GTID	last_committed=0	sequence_number=2
+#170814 11:48:35 server id 1  end_log_pos 767 CRC32 0x56e7f3f7 	GTID	last_committed=2	sequence_number=3
+#170814 11:48:49 server id 1  end_log_pos 1021 CRC32 0xb601ea8f 	GTID	last_committed=3	sequence_number=4
 ```
 
 在代码中有三个类包含这两个数值信息：
@@ -97,3 +101,100 @@ binlog_cache_data::flush --> set Transaction_ctx->sequence_number
 ```
 
 ## 4. Slave端MTS实现
+5.7同时支持基于schema和基于binlog组提交的并行复制，由参数slave_parallel_type控制，当为DATABASE时，启用基于schema的机制，当为LOGICAL_CLOCK时启用基于binlog组提交的机制。
+
+当调用START SLAVE命令时，slave实例上会启动IO线程和SQL线程(coordinator线程)，coordinator线程入口函数及顶层调用关系为：
+
+```
+handle_slave_sql --> slave_start_workers //fork worker线程，数量由参数slave_parallel_workers决定
+                 |__ exec_relay_log_event //while循环调用，每次调用处理一个日志event
+                 |__ slave_stop_workers //STOP SLAVE
+```
+
+整体的逻辑为，coordinator线程通过调用next_event从relay log读取一个日志event，再调用apply_event确定当前event应当下发到workers做并行重放，还是必须由coordinator自己做串行重放，如果确定应当下发到workers，则调用append_item_to_jobs将当前event添加到相应worker的工作队列中。相关函数调用关系为：
+
+```
+exec_relay_log_event --> next_event --> read_log_event
+                     |              |__ mts_checkpoint_routine //检查是否需要做checkpoint，后面介绍
+                     |__ apply_event_and_update_pos --> apply_event
+                                                    |__ append_item_to_jobs (pass the job to worker, da first)
+
+apply_event --> wait_for_workers_to_finish --> mts_checkpoint_routine //等待之前的并行workers执行结束
+            |__ apply_gtid_event --> do_apply_event(Incident_log_event) --> gtid_pre_statement_checks
+            |__ do_apply_event
+            |....................(上下不同分支，下为可下发到worker，上为需coordinator做重放)
+            |__ get_slave_worker --> schedule_next_event
+                                 |__ get_lease_occupied_worker
+```
+
+一个事务的所有日志event(在slave上称为一个group)会被下发到同一个worker执行，一个组提交里的所有事务可以在多条worker线程上并行回放。
+
+slave线程的调用关系为：
+
+```
+slave_worker_exec_job_group --> slave_worker_exec_event(while loop to pop job) --> update vars like CGEP
+                            |                                                  |__ do_apply_event_worker --> do_apply_event
+                            |__ slave_worker_ends_group(after breaking loop) --> commit_positions(update Slave_job_group in gaq)
+                                                                             |__ update CGEP related
+
+```
+
+调用关系中有提到gaq等，这是coordinator和workers之间通信的变量，主要相关的一些类包括：
+
+```
+class Relay_log_info: public Rpl_info //记录coordinator线程状态
+{
+    Slave_worker_array workers; //workers线程数组
+    Slave_committed_queue gaq; //G(roup)A(ssigned)Q(queue)，记录各事务在各worker上的分发状态，每个事务一个entry，entry类型为Slave_job_group
+    Preallocated_array<Slave_job_item, 8, true> curr_group_da; //d(efferred) a(rray)，当前事务的一些日志event不能确定是否能下发到worker时，放进这个数组里，比如Gtid_log_event, Begin Query event
+}
+
+class Slave_worker: public Relay_log_info //记录每条worker线程状态
+{
+    Slave_jobs_queue jobs; //工作队列，每个元素类型为Slave_job_item
+    Relay_log_info *c_rli; //coordinator指针
+    ulong id;
+    ulong gaq_index; //当前执行事务在coordinator线程gaq中的下标
+}
+
+typedef struct Slave_job_item //每条日志封装成一个job
+{
+    Log_event *data; //日志event
+    uint relay_number;
+    my_off_it relay_pos;
+} Slave_job_item;
+
+typedef struct st_slave_job_group //每个事务一个group，记录当前事务状态
+{
+    ulong worker_id;
+    Slave_worker *worker; //被下发到的worker
+    int32 done; //当前事务是否回放完成
+} Slave_job_group;
+```
+
+coordinator和worker的交互流程为：
+* 对一个事务开始的日志event，包括BEGIN和Gtid_log_event，函数get_slave_worker会构建一个Slave_job_group用来表示当前事务，并加入到Relay_log_info的gaq中；
+* 同样在get_slave_worker中，对于暂时不能确定能否下发到worker的事务，如上所述的刚读取到BEGIN或Gtid_log_event，将它们加入到Relay_log_info.curr_group_da中；
+* 当后续的日志event在get_slave_worker中判断可以下发，并且返回相应的worker指针后（从apply_event返回后），coordinator会调用append_job_items先将之前存放在Relay_log_info.curr_group_da中的Slave_job_item添加到相应的worker的Slave_worker.jobs队列中，然后再将当前日志event添加到该jobs队列中，worker线程会从jobs队列读取并回放日志；
+* 当worker执行完当前事务后，会把Relay_log_info.gaq中该事务对应的Slave_job_group里的done标记为真；
+* coordinator会调用函数mts_checkpoint_routune定期做“checkpoint”操作，将Relay_log_info.gaq中已经执行结束的事务移出队列，移出方式为从队列头开始检查，如果done为真则移出，否则停止扫描，并标记Low Water Mark为移出的最大编号事务；函数调用为：
+
+```
+mts_checkpoint_routine --> check if needed //检查距离上次checkpoint是否足够时间和执行了足够多事务
+                       |__ gaq->move_queue_head(remove done Slave_job_group and update lwm)
+                       |__ flush_info
+```
+
+基于schema的并行复制和上述介绍的代码实现时耦合在一起的，不过在get_slave_worker中是通过日志event涉及的schema对象获取worker（函数实现为map_db_to_worker），并将db到worker的映射关系保存在coordinator的一个hash表中(Relay_log_info.mapping_db_to_worker)，hash entry的结构为：
+
+```
+typedef struct st_db_worker_hash_entry
+{
+    const char *db;
+    Slave_worker *worker;
+    long usage; //使用这个分发映射关系的事务数量
+} db_worker_hash_entry
+```
+
+## 4. 总结
+5.7实现了基于主机binlog组提交分组信息的并行复制，去除了对于schema的限制，简化了coordinator线程分组逻辑。实际上，slave端的分组也并不完全由master组提交决定，这点从代码中binlog_prepare时获取last_committed而不是ordered_commit时可以看出。
