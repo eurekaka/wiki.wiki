@@ -63,7 +63,7 @@ tx1: END; -- commit，写入binlog 2，备库先重放binlog 1，重放binlog 2�
     MDL_EXCLUSIVE                     X          // 排它锁，可以写元数据，禁止其它线程读元数据，CREATE/DROP/RENAME/ALTER TABLE用
     ```
 
-元数据读写和表数据读写；ix和su；范围锁用ix s x
+元数据读写和表数据读写；ix和su；范围锁用ix s x；核心是冲突矩阵，包括两个；
 
   * enum_mdl_duration，锁获得后持续的时间范围
   * MDL_request，一次锁请求的封装
