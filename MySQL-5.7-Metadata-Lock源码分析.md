@@ -35,7 +35,7 @@ tx1: END; -- commit，写入binlog 2，备库先重放binlog 1，重放binlog 2�
        ```
        struct MDL_key
        {
-           enum_mdl_namespace
+           enum enum_mdl_namespace
           ｛
                GLOBAL = 0,         // global范围锁
                TABLESPACE,         // 表空间范围锁
@@ -67,3 +67,19 @@ tx1: END; -- commit，写入binlog 2，备库先重放binlog 1，重放binlog 2�
 
   * enum_mdl_duration，锁获得后持续的时间范围
   * MDL_request，一次锁请求的封装
+
+## MDL实现
+
+### 实现锁的基本要素
+基本原子操作
+等待队列，睡眠和唤醒
+PG实现
+mutex rwlock cond spin
+
+### 具体实现
+数据结构
+调用栈
+
+### Deadlock detector
+
+### Lock-free Hash Table
