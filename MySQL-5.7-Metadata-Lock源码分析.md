@@ -49,3 +49,6 @@ tx1: END; -- commit，写入binlog 2，备库先重放binlog 1，重放binlog 2�
        ```
 
        三元组以字符串的方式连续存储在m_ptr中。
+  * 2) enum_mdl_type，加锁的模式
+  * 3) enum_mdl_duration，锁获得后持续的时间范围
+  * 4) MDL_request，一次锁请求的封装
