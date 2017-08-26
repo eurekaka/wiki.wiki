@@ -37,7 +37,7 @@ tx1: END; -- commit，写入binlog 2，备库先重放binlog 1，重放binlog 2�
        {
            enum_mdl_namespace
           ｛
-               GLOBAL = 0,         // 全局范围锁
+               GLOBAL = 0,         // global范围锁
                TABLESPACE,         // 表空间范围锁
                SCHEMA,             // 数据库范围锁
                TABLE,              // 表目标锁
