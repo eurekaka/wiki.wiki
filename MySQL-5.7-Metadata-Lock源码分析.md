@@ -26,7 +26,7 @@ tx1: END; -- commit，写入binlog 2，备库先重放binlog 1，重放binlog 2�
   * Lock-free MDL hash table (5.7)
   * 对常用锁模式的Lock-free加锁 (5.7)
 
-本文将介绍5.7中的最终实现。
+本文将介绍5.7中的实现。
 
 ## 2. MDL使用
 内核开发过程中有时候需要使用MDL子系统，关于MDL使用有几个重要的概念：
