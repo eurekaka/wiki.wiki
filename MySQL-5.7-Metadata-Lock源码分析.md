@@ -356,7 +356,7 @@ MDL子系统的初始化调用栈为：
   * obstrusive mode: 重量级锁，不能走lock-free代码路径
   * nonobtrusive mode: 轻量级锁，可以总lock-free代码路径，只包括IX, S, SH, SR和SW，被DML使用，互相之间不冲突
   代码中用了一个原子数据类型的变量m_unobtrusive_lock_increment记录了各种nonobtrusive锁的授予计数，由于obtrusive mode锁之间不冲突，如果之前被授予的锁模式全部为nonobtrusive mode，则可以直接原子地将相应模式的授予计数加一即可成功获取锁，在这个代码路径中，整个锁获取过程lock free，即为fast path优化；
-* 对于不能走fast path的情况，会首先获取MDL_lock中的读写锁，然后调用can_grant_lock()分别检查MDL_lock中的授予队列和等待队列的冲突矩阵，判断是否可以获取锁；如果不能，将当前ticket保存在out_ticket中，并保持MDL_request.ticket为空；注意获取失败情况下从头try_acquire_lock_impl中返回时是持有MDL_lock中的读写锁的。
+* 对于不能走fast path的情况，会首先获取MDL_lock中的读写锁，然后调用can_grant_lock()分别检查MDL_lock中的授予队列和等待队列的冲突矩阵，判断是否可以获取锁；如果不能，将当前ticket保存在out_ticket中，并保持MDL_request.ticket为空；注意获取失败情况下从try_acquire_lock_impl中返回时是持有MDL_lock中的读写锁的。
 * 调用栈为：
 
 ```
