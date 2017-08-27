@@ -351,12 +351,13 @@ MDL子系统的初始化调用栈为：
 
 锁获取的流程为：
 * 首先调用try_acquire_lock_impl尝试获取锁，如果获取成功则返回；如果不能获取，则将代表这次锁获取的MDL_ticket加入到对应MDL_lock的等待队列中，然后调用deadlock detector的接口find_deadlock()检查是否存在死锁，如果不存在则调用MDL_wait的成员函数睡眠，等待别的线程唤醒；唤醒后检查是否被授予了锁（有可能是等待超时或者被其他线程检测出死锁并标记为victim），并做相关的清理工作。
-* 在try_acquire_lock_impl中，首先通过find_ticket()判断目标锁是否之前已经被获取过，如果是，直接返回，否则构造一个MDL_ticket用于报错获取结果；
-* 然后从全局的lock-free哈希表中获取对应的MDL_lock对象，并判断试图获取的锁的模式是否可以走lock free的路径，这里将锁模式划分为两类：
+* 在try_acquire_lock_impl中，首先通过find_ticket()判断目标锁是否之前已经被获取过，如果是，直接返回，否则构造一个MDL_ticket用于保存获取结果；
+* 然后从全局的lock-free哈希表中查找或插入对应的MDL_lock对象，并判断试图获取的锁模式是否可以走lock free的代码路径，这里将锁模式划分为两类：
   * obstrusive mode: 重量级锁，不能走lock-free代码路径
-  * nonobtrusive mode: 轻量级锁，可以总lock-free代码路径，只包括IX, S, SH, SR和SW，被DML使用，互相之间不冲突
-  代码中用了一个原子数据类型的变量m_unobtrusive_lock_increment记录了各种nonobtrusive锁的授予计数，由于obtrusive mode锁之间不冲突，如果之前被授予的锁模式全部为nonobtrusive mode，则可以直接原子地将相应模式的授予计数加一即可成功获取锁，在这个代码路径中，整个锁获取过程lock free，即为fast path优化；
-* 对于不能走fast path的情况，会首先获取MDL_lock中的读写锁，然后调用can_grant_lock()分别检查MDL_lock中的授予队列和等待队列的冲突矩阵，判断是否可以获取锁；如果不能，将当前ticket保存在out_ticket中，并保持MDL_request.ticket为空；注意获取失败情况下从try_acquire_lock_impl中返回时是持有MDL_lock中的读写锁的。
+  * nonobtrusive mode: 轻量级锁，可以走lock-free代码路径，只包括IX, S, SH, SR和SW，被DML使用，互相之间不冲突
+  代码中用了一个原子数据类型的变量m_fast_path_state的各个比特位段记录了各种nonobtrusive锁的授予计数，以及当前锁上是否授予过obtrusive mode锁，由于obtrusive mode锁之间不冲突，如果之前被授予的锁模式全部为nonobtrusive mode，则可以直接原子地将相应模式的授予计数加一即可成功获取锁，在这个代码路径中，整个锁获取过程只原子地操作m_fast_path_state, 是lock free的，即为fast path优化；
+* 对于不能走fast path的情况，会首先获取MDL_lock中的读写锁，记录相关的状态，然后调用can_grant_lock()分别检查MDL_lock中的授予队列和等待队列的冲突矩阵，判断是否可以获取锁；如果不能，将当前ticket保存在out_ticket中，并保持MDL_request.ticket为空；注意获取失败情况下从try_acquire_lock_impl()中返回时是持有MDL_lock中的读写锁的。
+* 整个过程中不管加锁成功失败都会记录很多的状态信息，比如上述数据结构和类中的MDL_lock.m_granted, MDL_lock.m_waiting, MDL_context.m_waiting_for, MDL_context.m_tickets，MDL_ticket.m_ctx, MDL_ticket.m_lock, 三者之间通过这些成员变量形成关联。记录这些信息的目的是为死锁检测提供线索，后面章节会具体介绍死锁检测机制。
 * 调用栈为：
 
 ```
@@ -390,7 +391,96 @@ acquire_lock --> try_acquire_lock_impl --> find_ticket // check if we have alrea
              |__ check wait_status and clean up
 ```
 
+释放锁的逻辑相较于获取更简单：
+* 首先判断锁获取时是否通过fast path，如果是则原子地将m_fast_path_state中相应比特位的授予计数减一，并调用reschedule_waiters()唤醒一个线程（将锁授予该线程）；
+* 如果是slow path，则获取MDL_lock中的rwlock，将自己从授予链表m_granted上移除，并更新m_fast_path_state中的相应标记位，然后调用reschedule_waiters()唤醒一个线程（将锁授予该线程），并做状态信息的清理；
+* reschedule_waiters()进入时是一定持有MDL_lock的rwlock的，该函数遍历MDL_lock.m_waiting链表，对每个元素调用can_grant_lock()检查互斥矩阵判定是否可以授予该锁，如果可以则将该线程的m_wait_status修改并调用pthread_cond_signal()唤醒线程（将锁授予该线程），并帮助该线程更新状态信息。
+* 调用栈为：
 
-### Deadlock detector
+```
+release_lock --> if ticket->m_is_fast_path --> get_unobtrusive_lock_increment
+             |                             |__ old_state = lock->m_m_fast_path_state
+             |                             |__ do{mysql_prlock_wrlock();reschedule_waiters();mysql_prlock_unlock()} while(!lock->fast_path_state_cas())
+             |__ slow path --> lock->remove_ticket --> mysql_prlock_wrlock()
+             |                                     |__ remove_ticket
+             |                                     |__ update flags, fast_path_state_cas()
+             |                                     |__ reschedule_waiters()
+             |                                     |__ mysql_prlock_unlock()
+             |__ MDL_context::m_tickets.remove()
+             |__ MDL_ticket::destroy()
+
+reschedule_waiters(rwlock held) --> iterate m_waiting --> can_grant_lock --> yes --> m_wait.set_status(GRANTED) --> mysql_mutex_lock()
+                                                                                 |                              |__ m_wait_status = status_arg
+                                                                                 |                              |__ mysql_cond_signal()
+                                                                                 |                              |__ mysql_mutex_unlock()
+                                                                                 |__ cleanups, m_waiting.remove_ticket, m_granted.add_ticket
+```
+
+其他的一些MDL接口都是基于这两个基本操作实现的，比如MDL_context::upgrade_shared_lock()是调用MDL_context::acquire_lock()获取新的ticket，并移除老的ticket；MDL_context::release_locks_stored_before()是循环调用MDL_context::release_lock()，实现类似与锁获取的回滚。
+
+### 死锁检测
+上面章节中提到了锁获取过程中，线程在进入睡眠状态前会调用find_deadlock()检测是否存在死锁。死锁产生的根本原因是线程在持有锁的同时去等待另一个锁，另一个锁被其他线程持有，所以就会存在线程之间的依赖关系，如果依赖关系中出现了环，则产生了死锁。
+
+上面章节还提到，MDL_context, MDL_ticket和MDL_lock中存了很多状态信息，这些状态信息是死锁检测的依据。死锁检测过程具体为：
+* 每一个MDL_context只能等待在一个锁上，记录在MDL_context.m_waiting_for(MDL_ticket类型)中；该MDL_ticket记录了所等待的MDL_lock，记录在MDL_ticket.m_lock中；而MDL_lock中记录了该锁授予的线程和等待在该锁上的线程，分别在m_granted和m_waiting中；
+* 所以我们可以推论出当前MDL_context（线程）所依赖的那些MDL_context，将这个依赖关系形成一个有向图，并从图中一点出发遍历这个图，如果遍历过程中再次遇到了当前MDL_context，则表示图中有环，即存在死锁;
+* 在这个环里，可以找出"权重"最低的MDL_context(权重通过MDL_ticket::get_deadlock_weight()获得)，将它选为victim，即让他放弃正在获取的和已经持有的锁，至少解开图中的一条有向边；
+* 循环这个选择victim的过程，直到依赖图中不存在环；
+* 在遍历依赖图时，会首先检查距离为1的所有直接相邻MDL_context，如果没有环则用深度优先的方式递归的检查相邻MDL_context，并用一个Deadlock_detection_visitor类做context类记录整个遍历过程的中间变量，以及起始MDL_context；整个遍历过程可以看作是DFS加一个步长为1的BFS优化；
+* 值得注意的是，每个MDL_lock上不止授予链表中的元素需要检测是否存在依赖边，等待链表中的元素也需要，因为MySQL通过等待互斥矩阵实现了锁授予的优先级；这点和PostgreSQL不一样，PostgreSQL只有一个互斥矩阵(存储在静态结构LockConflicts中)，优先级是通过先来先得的方式体现的；相应的，MySQL也不存在PostgreSQL因为先来先得所引入的soft edge和hard edge的概念，进而不存在死锁检测中通过调整等待队列中元素顺序来试图消除死锁的实现；
+
+调用栈为：
+
+```
+MDL_context::find_deadlock --> while(1) --> Deadlock_detection_visitor // each round would spot one victim, remove one node from graph
+                                        |__ MDL_context::visit_subgraph --> MDL_ticket::accept_visitor --> MDL_lock::visit_subgraph --> mysql_prlock_rdlock(&m_rwlock)
+                                        |                                                                                           |__ enter_node // depth++, if overflow, terimate and say deadlock found
+                                        |                                                                                           |__ BFS direct neibors, including granted and waiting, inspect_edge() --> check if it is starting MDL_context
+                                        |                                                                                           |__ DFS neibors, including granted and waiting, recursive MDL_context::visit_subgraph
+                                        |                                                                                           |__ leave_node // depth--
+                                        |                                                                                           |__ mysql_prlock_unlock
+                                        |__ set victim m_waiting_status VICTIM
+```
 
 ### Lock-free Hash Table
+上面章节也提到了，所有的锁对象都存放在一个全局的hash表中(LF_HASH)，这个hash表实现为lock-free的。在5.7之前的版本中，hash表实现为带分区的形式，但访问需要加锁。LF_HASH的实现是很经典的lock-free数据结构实现方式：用Copy-on-Write的方式，每次需要修改并发数据结构时都重新构造一个新的版本，然后原子地将指向数据结构的全局指针替换掉。这种方式有个问题是老的结构体内存什么时候释放，如果在指针替换后立即释放，之前线程可能会在内存free掉之后还会通过之前存在local的指针访问该结构，那么就可能会出现segment fault。
+
+解决这个问题的方法有很多：
+* 一个流派是用引用计数，但引用计数的问题是访问全局指针和通过全局指针访问引用计数不能是原子的，那么就会存在如下race condition：
+
+```
+thd1: save object pointer to register(old one)          //1
+thd2: save object pointer to register(old one)          //2
+thd2: override old object counter to new object         //3
+thd2: read and check reference counter                  //4
+thd2: free old object memory                            //5
+thd1: atomic increment reference counter, SIGSEGV       //6 key here is 1 and 6 are not atomic
+```
+
+还是没能避免segment fault；进一步解决这个问题的方式是用一个独立的读写锁保护引用计数，或者引入一个中间层结构体，给每个结构体加一个版本号，将引用计数和版本号一起存放在一个原子数据类型中，并通过原子读写指令在写之前判断版本和读时是否一致，通过这种方式将保护引用计数的读写锁去掉。后者的关键在于中间层结构体需要在并发周期内一直可访问，所以中间层结构体需要专门的分配器。
+
+* 另一个流派的方法被称作harzard pointer，也是LF_HASH所采用的方式。不同于引用计数，每个线程在访问全局指针(这个共享的全局指针即为harzard pointer)前，先将该指针存放在一个全局变量中，访问结束后将该变量置为NULL，当发生全局指针替换时，遍历所有的线程，看要覆盖版本的指针是否被其他线程访问，如果没有任何线程访问，则free该指针指向的内存。工程实现上，为了提升性能，会批量遍历线程，判断一批指针是否可被free。
+
+* 在MySQL中，定义了pin来记录线程所访问的指针，用pinbox来管理所有的pin，当替换一个全局指针时，将其添加到叫purgatory的数据结构中，当purgatory中指针超过一定数量时批量遍历pinbox决定是否释放指针指向的内存。具体来说，LF_HASH被实现为LF_DYNARRAY，其中每个元素在MDL子系统中为一个MDL_lock对象，每个MDL_lock对象有最多4个pin，pin[0]和pin[1]一般用作临时用途，pin[2]是一般意义上的harzard pointer中的本地版本，每次通过lf_hash_search()读取一个hash表中的元素时，将该元素指针保存在pin[2]中，访问结束，通过调用lf_hash_search_unpin()将pin[2]置为NULL；总的来说，LF_HASH的实现，一是通过每个元素指针的原子赋值操作保证并发下的正确性，二是通过pinbox实现harzard pointer来安全回收内存。值得一提的是，harzard pointer实现中在保存全局指针到本地时有一个经典的double check逻辑：
+
+  ```
+  void *g_hp_local_array[MAX_THREAD_ID]; // global
+
+  void *ref = NULL;
+
+  while(1)
+  {
+      ref = g_ptr; // save global pointer locally             //1
+      g_hp_local_array[thread_id] = ref;                      //2
+
+      if (ref == g_ptr) // not overriden, safe now on         //3
+          break;
+  }
+  // the double check is very important, if thd1 executes line 1, then is scheduled before line 2, then thd 2
+  // find no reference for the old g_ptr in g_hp_local_array, so frees the object, then thd1 gets back to line 2
+  ```
+
+  这个逻辑在MySQL中也是存在的。
+
+## 总结
+本文介绍了MDL子系统的使用和实现细节，包括锁获取与释放，死锁检测和实现中用到的相关lock free优化。
