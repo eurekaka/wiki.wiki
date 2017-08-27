@@ -233,7 +233,7 @@ tx1: END; -- commit，写入binlog 2，备库先重放binlog 1，重放binlog 2�
   }
   ```
 
-## MDL实现
+## 3. MDL实现
 
 ### 实现锁的基本要素
 
@@ -418,7 +418,7 @@ reschedule_waiters(rwlock held) --> iterate m_waiting --> can_grant_lock --> yes
 
 其他的一些MDL接口都是基于这两个基本操作实现的，比如MDL_context::upgrade_shared_lock()是调用MDL_context::acquire_lock()获取新的ticket，并移除老的ticket；MDL_context::release_locks_stored_before()是循环调用MDL_context::release_lock()，实现类似与锁获取的回滚。
 
-### 死锁检测
+## 4. 死锁检测
 上面章节中提到了锁获取过程中，线程在进入睡眠状态前会调用find_deadlock()检测是否存在死锁。死锁产生的根本原因是线程在持有锁的同时去等待另一个锁，另一个锁被其他线程持有，所以就会存在线程之间的依赖关系，如果依赖关系中出现了环，则产生了死锁。
 
 上面章节还提到，MDL_context, MDL_ticket和MDL_lock中存了很多状态信息，这些状态信息是死锁检测的依据。死锁检测过程具体为：
@@ -442,7 +442,7 @@ MDL_context::find_deadlock --> while(1) --> Deadlock_detection_visitor // each r
                                         |__ set victim m_waiting_status VICTIM
 ```
 
-### Lock-free Hash Table
+## 5. Lock-free Hash Table
 上面章节也提到了，所有的锁对象都存放在一个全局的hash表中(LF_HASH)，这个hash表实现为lock-free的。在5.7之前的版本中，hash表实现为带分区的形式，但访问需要加锁。LF_HASH的实现是很经典的lock-free数据结构实现方式：用Copy-on-Write的方式，每次需要修改并发数据结构时都重新构造一个新的版本，然后原子地将指向数据结构的全局指针替换掉。这种方式有个问题是老的结构体内存什么时候释放，如果在指针替换后立即释放，之前线程可能会在内存free掉之后还会通过之前存在local的指针访问该结构，那么就可能会出现segment fault。
 
 解决这个问题的方法有很多：
@@ -482,5 +482,5 @@ MDL_context::find_deadlock --> while(1) --> Deadlock_detection_visitor // each r
 
   这个逻辑在MySQL中也是存在的。
 
-## 总结
+## 6. 总结
 本文介绍了MDL子系统的使用和实现细节，包括锁获取与释放，死锁检测和实现中用到的相关lock free优化。
