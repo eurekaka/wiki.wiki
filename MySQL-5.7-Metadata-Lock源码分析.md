@@ -448,16 +448,16 @@ MDL_context::find_deadlock --> while(1) --> Deadlock_detection_visitor // each r
 解决这个问题的方法有很多：
 * 一个流派是用引用计数，但引用计数的问题是访问全局指针和通过全局指针访问引用计数不能是原子的，那么就会存在如下race condition：
 
-```
-thd1: save object pointer to register(old one)          //1
-thd2: save object pointer to register(old one)          //2
-thd2: override old object counter to new object         //3
-thd2: read and check reference counter                  //4
-thd2: free old object memory                            //5
-thd1: atomic increment reference counter, SIGSEGV       //6 key here is 1 and 6 are not atomic
-```
+  ```
+  thd1: save object pointer to register(old one)          //1
+  thd2: save object pointer to register(old one)          //2
+  thd2: override old object counter to new object         //3
+  thd2: read and check reference counter                  //4
+  thd2: free old object memory                            //5
+  thd1: atomic increment reference counter, SIGSEGV       //6 key here is 1 and 6 are not atomic
+  ```
 
-还是没能避免segment fault；进一步解决这个问题的方式是用一个独立的读写锁保护引用计数，或者引入一个中间层结构体，给每个结构体加一个版本号，将引用计数和版本号一起存放在一个原子数据类型中，并通过原子读写指令在写之前判断版本和读时是否一致，通过这种方式将保护引用计数的读写锁去掉。后者的关键在于中间层结构体需要在并发周期内一直可访问，所以中间层结构体需要专门的分配器。
+  还是没能避免segment fault；进一步解决这个问题的方式是用一个独立的读写锁保护引用计数，或者引入一个中间层结构体，给每个结构体加一个版本号，将引用计数和版本号一起存放在一个原子数据类型中，并通过原子读写指令在写之前判断版本和读时是否一致，通过这种方式将保护引用计数的读写锁去掉。后者的关键在于中间层结构体需要在并发周期内一直可访问，所以中间层结构体需要专门的分配器。
 
 * 另一个流派的方法被称作harzard pointer，也是LF_HASH所采用的方式。不同于引用计数，每个线程在访问全局指针(这个共享的全局指针即为harzard pointer)前，先将该指针存放在一个全局变量中，访问结束后将该变量置为NULL，当发生全局指针替换时，遍历所有的线程，看要覆盖版本的指针是否被其他线程访问，如果没有任何线程访问，则free该指针指向的内存。工程实现上，为了提升性能，会批量遍历线程，判断一批指针是否可被free。
 
