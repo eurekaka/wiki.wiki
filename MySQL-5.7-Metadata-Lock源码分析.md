@@ -427,7 +427,7 @@ reschedule_waiters(rwlock held) --> iterate m_waiting --> can_grant_lock --> yes
 * 在这个环里，可以找出"权重"最低的MDL_context(权重通过MDL_ticket::get_deadlock_weight()获得)，将它选为victim，即让他放弃正在获取的和已经持有的锁，至少解开图中的一条有向边；
 * 循环这个选择victim的过程，直到依赖图中不存在环；
 * 在遍历依赖图时，会首先检查距离为1的所有直接相邻MDL_context，如果没有环则用深度优先的方式递归的检查相邻MDL_context，并用一个Deadlock_detection_visitor类做context类记录整个遍历过程的中间变量，以及起始MDL_context；整个遍历过程可以看作是DFS加一个步长为1的BFS优化；
-* 值得注意的是，每个MDL_lock上不止授予链表中的元素需要检测是否存在依赖边，等待链表中的元素也需要，因为MySQL通过等待互斥矩阵实现了锁授予的优先级；这点和PostgreSQL不一样，PostgreSQL只有一个互斥矩阵(存储在静态结构LockConflicts中)，优先级是通过先来先得的方式体现的；相应的，MySQL也不存在PostgreSQL因为先来先得所引入的soft edge和hard edge的概念，进而不存在死锁检测中通过调整等待队列中元素顺序来试图消除死锁的实现；
+* 值得注意的是，每个MDL_lock上不止授予链表中的元素需要检测是否存在依赖边，等待链表中的元素也需要，因为MySQL通过等待互斥矩阵实现了锁授予的优先级；这点和PostgreSQL不一样，PostgreSQL只有一个互斥矩阵(存储在静态结构LockConflicts中)，优先级是通过FIFO的方式体现的；相应的，MySQL也不存在PostgreSQL因为FIFO带来的soft edge和hard edge的概念，进而不存在死锁检测中通过调整等待队列中元素顺序来试图消除死锁的实现；
 
 调用栈为：
 
