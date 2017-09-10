@@ -30,7 +30,7 @@ tx1: END; -- commit，写入binlog 2，备库先重放binlog 1，重放binlog 2�
 
 ## 2. MDL使用
 内核开发过程中有时候需要使用MDL子系统，关于MDL使用有几个重要的概念：
-  * MDL_key, 用来标识要加锁的目标对象，是一个三元组，namespace:db_name:table_name；db_name和table_name很好理解，namespace是一个枚举，表示目标对象的分类，根据namespace判定后续的db_name和table_name是否有效。目标对象分为两大类，范围锁(scoped lock)和目标锁(object lock)，常见的范围锁类型包括GLOBAL, SCHEMA, TABLESPACE和COMMIT，常见的目标锁类型主要为TABLE。MDL_key在代码中的定义为：
+  * MDL_key, 用来标识要加锁的目标对象，是一个三元组，namespace:db_name:object_name；db_name和object_name很好理解，namespace是一个枚举，表示目标对象的分类，根据namespace判定后续的db_name和object_name的含义以及是否有效。目标对象分为两大类，范围锁(scoped lock)和目标锁(object lock)，常见的范围锁类型包括GLOBAL, SCHEMA, TABLESPACE和COMMIT，常见的目标锁类型主要为TABLE。MDL_key在代码中的定义为：
 
        ```
        struct MDL_key
