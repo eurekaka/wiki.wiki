@@ -3,12 +3,56 @@ MySQL 5.6引入了基于schema的并行复制，即如果binlog events操作的�
 
 基于schema的并行复制MTS(Multi-Threaded Slave)能一定程度上解决之前由于单线程重放relay log造成的备库延迟问题，但当用户的实例只有一个schema时备库延迟的问题还是不能解决，而单库多表是比较常见的情形。
 
-MySQL 5.7实现了基于master节点binlog组提交的并行复制，打破了之前schema的限制，很大程度提升了备库重放日志效率。
+MySQL 5.7先是实现了基于commit-parent的并行复制，打破了之前schema的限制，很大程度提升了备库重放日志效率。在最新代码中，并行复制进一步被优化为基于lock-interval的方式，在重放日志时相较于commit-parent方式有更大的并行度。
 
-## 2. binlog组提交
-5.7 MTS实现的原理很简单，对于能够在master节点同一个group里commit的事务，他们同时prepare成功说明之间不存在冲突，那么可以在slave节点按事务为单位做并行重放。
+## 2. 基于commit-parent的并行复制
 
-先介绍下主库的组提交。为了提供事务的D(Durability)属性，对于涉及数据写的事务，在返回commit成功之前需要先将WAL fsync到磁盘(出于平衡性能和crash safe的考虑，MySQL提供了两个参数控制这种行为: sync_binlog和innodb_flush_log_at_trx_commit，后面的讨论都假设这两个值设置为1)。如果每个事务提交都执行一次fsync会导致性能不高，所以MySQL实现了在fsync时将多个事务的WAL同时写到磁盘上，即组提交，包括binlog组提交和innodb redo log组提交。
+commit-parent方式的原理很简单，如果两个事务能在master节点同时prepare成功，说明他们之间不存在冲突，那么这两个事务可以在slave节点做并行重放。
+
+为了能让slave知道两个事务是否同时prepare成功，master节点需要将事务prepare的时间戳记录在binlog中以供slave读取。MySQL以事务提交的时间点为分界将时间轴划分为很多小的时间片，每个事务的提交意味着当前时间片的结束，以及下一个时间片的开始；每个事务在prepare时获取当前时间片的起始时间点，作为该事务的prepare时间戳。
+
+MySQL将时间戳实现为逻辑时间戳，是一个全局单调递增的计数器，所以每个事务在prepare时获取一个计数值，这个计数值被称作该事务的commit-parent，每个事务在commit时将这个全局计数器加1。如果两个事务拥有相同的commit-parent，则意味着这两个事务在同一个时间片里prepare成功，于是他们可以被并行地重放。所以slave端逻辑很简单，只需要判断当前事务和正在执行的事务是否拥有相同的commit-parent，然后决定能否和正在执行的事务一起执行。
+
+一个例子如下：
+
+```
+    Trx1 ------------P----------C-------------------------------->
+                                |
+    Trx2 ----------------P------+---C---------------------------->
+                                |   |
+    Trx3 -------------------P---+---+-----C---------------------->
+                                |   |     |
+    Trx4 -----------------------+-P-+-----+----C----------------->
+                                |   |     |    |
+    Trx5 -----------------------+---+-P---+----+---C------------->
+                                |   |     |    |   |
+    Trx6 -----------------------+---+---P-+----+---+---C---------->
+                                |   |     |    |   |   |
+    Trx7 -----------------------+---+-----+----+---+-P-+--C------->
+                                |   |     |    |   |   |  |
+```
+
+横轴为每个事务的时间线，P为prepare时间点，C为commit时间点；竖线表示因为事务提交所导致的时间片划分。在这个例子中，Trx1, Trx2和Trx3可以并行重放，Trx5和Trx6可以并行重放。
+
+## 3. 基于lock-interval的并行复制
+
+上面例子中，在slave端重放时，Trx4不能和Trx5, Trx6做并行重放，但是这三个事务同时prepare成功了，他们之间并不存在锁冲突，所以是可以并行重放的。为了解决这类问题，MySQL实现了基于lock-interval的并行复制。这种方式的原理是，如果两个事务同时获得了其所需的所有锁，则表明这两个事务不冲突，可以同时重放。所以MySQL定义了lock-interval的概念：表示事务从获得所需所有锁开始，到释放第一个锁为止，这中间的时间段。为了简单地描述这个时间段，lock-interval的起始点被定义为事务中最后一个DML语句prepare的时间戳，终止点被定义为事务在引擎层commit前的时间戳。如果两个事务的lock-interval有重叠，说明它们不存在锁冲突，可以并行重放。图例如下：
+
+```
+  - 可并行重放：
+    Trx1 -----L---------C------------>
+    Trx2 ----------L---------C------->
+
+  - 不能并行重放：
+    Trx1 -----L----C----------------->
+    Trx2 ---------------L----C------->
+```
+
+同commit-parent方式一样，master端需要将每个事务的lock-interval记录在binlog中，slave端读取到之后和正在执行的事务的lock-interval比较，如果当前事务的起始点晚于正在执行事务中最早的终止点，则当前事务必须等到所有正在执行事务结束后才能执行；否则可以和正在执行事务并行执行。lock-interval也是用逻辑时间戳来表示的，起始点和终止点分别记录在binlog中的last_committed和sequence_number中，生成这两个值的过程会在后面介绍。生成两个值的过程和binlog组提交耦合地很紧，所以先介绍下binlog组提交原理。
+
+## 4. binlog组提交
+
+为了提供事务的D(Durability)属性，对于涉及数据写的事务，在返回commit成功之前需要先将WAL fsync到磁盘(出于平衡性能和crash safe的考虑，MySQL提供了两个参数控制这种行为: sync_binlog和innodb_flush_log_at_trx_commit，后面的讨论都假设这两个值设置为1)。如果每个事务提交都执行一次fsync会导致性能不高，所以MySQL实现了在fsync时将多个事务的WAL同时写到磁盘上，即组提交，包括binlog组提交和innodb redo log组提交。
 
 对于单个事务提交，为了保证redo log和binlog的一致性，MySQL实现了2PC，流程如下(图片来源：http://mysqlmusings.blogspot.com/2012/06/binary-log-group-commit-in-mysql-56.html)：
 
@@ -39,8 +83,9 @@ MYSQL_BIN_LOG::ordered_commit --> process_flush_stage_queue --> ha_flush_logs //
 * binlog_max_flush_queue_time:这个参数只在5.7.9之前生效，当事务发现自己是flush阶段leader之后，并不马上进入下一阶段，而是等待binlog_max_flush_queue_time再继续。这样做好处是一次可以fsync更多事务，坏处是可能导致单个事务响应变慢；
 * binlog_group_commit_sync_delay和binlog_group_commit_sync_no_delay_count：等待binlog_group_commit_sync_delay毫秒直到收集到binlog_group_commit_sync_no_delay_count个事务时，进行一次组提交；
 
-## 3. Master端MTS支持
-slave端需要binlog组提交的分组信息，作为并行重放的依据，所以master需要将分组信息存在binlog中，以便slave coordinator线程读取。在binlog中，分组信息通过两个值表征，last_committed值和sequence_number，每一条Gtid_event包含这两个值，在日志中体现为：
+## 5. Master端MTS支持
+
+前面提到，在binlog中，lock-interval通过两个值表征，last_committed值和sequence_number，每一条Gtid_event都包含这两个值，在日志中体现为：
 
 ```
 [gpadmin@~/workspace/install/data]$ mysqlbinlog master-bin.000002 | grep last_committed
@@ -55,8 +100,8 @@ slave端需要binlog组提交的分组信息，作为并行重放的依据，所
 ```
 class Gtid_event: public Binary_log_event
 {
-  long long int last_committed; //当前binlog文件中，事务组的编号
-  long long int sequence_number; //当前binlog文件中，事务在该组中的编号
+  long long int last_committed; //当前binlog文件中，lock-interval起始点
+  long long int sequence_number; //当前binlog文件中，lock-interval终止点
 }
 
 class Transaction_ctx
@@ -73,14 +118,14 @@ class MYSQL_BIN_LOG: public TC_LOG
 
 class Logical_clock
 {
-   int64 state; //“绝对”组编号
-   int64 offset; //每次rotate时记录当前state值，即上一个binlog文件中的最大“绝对”组编号
+   int64 state;
+   int64 offset; //每次rotate时记录当前state值
 }
 ```
 
 数值的产生以及流动如下：
-* 所有数值都来源于MYSQL_BIN_LOG，每个事务在prepare时获取MYSQL_BIN_LOG.max_committed_transactions.state，记录在Transaction_ctx.last_committed中，表示当前事务所属的“绝对”组编号，代码实现为：`binlog_prepare --> store_commit_parent`；每个事务在组提交的flush阶段获取MYSQL_BIN_LOG.transaction_counter，记录在Transaction_ctx.sequence_number中，表示当前事务的“绝对”编号；
-* 在组提交的flush阶段，获取Transaction_ctx.last_committed和Transaction_ctx.sequence_number后，计算该事务日志在当前binlog文件中的“相对”数值，计算方式为`Transaction_ctx.last_committed - MYSQL_BIN_LOG.max_committed_transactions.offset`，记录在Gtid_event的last_committed中；`Transaction_ctx.sequence_number - MYSQL_BIN_LOG.max_committed_transactions.offset`，记录在Gtid_event的sequence_number中；Gtid_event会被写入到binlog中；代码实现在`binlog_cache_data::flush`中；
+* 所有数值都来源于MYSQL_BIN_LOG，每个事务在prepare时获取MYSQL_BIN_LOG.max_committed_transactions.state，记录在Transaction_ctx.last_committed中，表示当前事务lock-interval起始时间戳(绝对值)，代码实现为：`binlog_prepare --> store_commit_parent`；每个事务在组提交的flush阶段获取MYSQL_BIN_LOG.transaction_counter，记录在Transaction_ctx.sequence_number中，表示当前事务lock-interval终止时间戳(绝对值)；注意，上面提到起始时间戳是事务中最后一条DML语句prepare时的时间戳，在代码实现中，为了方便，事务中每条DML语句prepare时都会更新last_committed，所以最后一条DML会覆盖之前的值；
+* 在组提交的flush阶段，获取Transaction_ctx.last_committed和Transaction_ctx.sequence_number后，计算该事务日志在当前binlog文件中的“相对”lock-interval，计算方式为`Transaction_ctx.last_committed - MYSQL_BIN_LOG.max_committed_transactions.offset`，记录在Gtid_event的last_committed中；`Transaction_ctx.sequence_number - MYSQL_BIN_LOG.max_committed_transactions.offset`，记录在Gtid_event的sequence_number中；Gtid_event会被写入到binlog中；代码实现在`binlog_cache_data::flush`中；
 * 当一次组提交结束时，在commit阶段中，找出这一组事务中的最大Transaction_ctx.sequence_number，写入到MYSQL_BIN_LOG.max_committed_transactions.state中；每次binlog rotate时将当前MYSQL_BIN_LOG.max_committed_transactions.state记录到MYSQL_BIN_LOG.max_committed_transactions.offset中；代码实现在`ordered_commit --> process_commit_stage_queue --> update_max_committed`中；
 
 整个过程代码调用关系如下：
@@ -96,12 +141,10 @@ ordered_commit --> process_flush_stage_queue --> ha_flush_logs(fsync innodb prep
 binlog_cache_data::flush --> set Transaction_ctx->sequence_number
                          |__ MYSQL_BIN_LOG::write_gtid, generate Gtid_log_event, relative sequence_number/last_committed
                          |__ MYSQL_BIN_LOG::write_cache --> do_write_cache
-                                                        |__ write_incident
 
 ```
 
-## 4. Slave端MTS实现
-5.7同时支持基于schema和基于binlog组提交的并行复制，由参数slave_parallel_type控制，当为DATABASE时，启用基于schema的机制，当为LOGICAL_CLOCK时启用基于binlog组提交的机制。
+## 6. Slave端MTS实现
 
 当调用START SLAVE命令时，slave实例上会启动IO线程和SQL线程(coordinator线程)，coordinator线程入口函数及顶层调用关系为：
 
@@ -120,14 +163,14 @@ exec_relay_log_event --> next_event --> read_log_event
                                                     |__ append_item_to_jobs (pass the job to worker, da first)
 
 apply_event --> wait_for_workers_to_finish --> mts_checkpoint_routine //等待之前的并行workers执行结束
-            |__ apply_gtid_event --> do_apply_event(Incident_log_event) --> gtid_pre_statement_checks
+            |__ apply_gtid_event
             |__ do_apply_event
             |....................(上下不同分支，下为可下发到worker，上为需coordinator做重放)
-            |__ get_slave_worker --> schedule_next_event
+            |__ get_slave_worker --> schedule_next_event --> wait_for_last_committed_trx
                                  |__ get_lease_occupied_worker
 ```
 
-一个事务的所有日志event(在slave上称为一个group)会被下发到同一个worker执行，一个组提交里的所有事务可以在多条worker线程上并行回放。
+一个事务的所有日志event(在slave上称为一个group)会被下发到同一个worker执行，多个事务可能在多条worker线程上并行执行。如果一个事务被判断为应当下发到worker执行，在将其指派给相应worker前，需要判断该事务是否可以和所有workers上正在执行的事务同时执行。这部分逻辑实现在函数`schedule_next_event --> wait_for_last_committed_trx`中，简单地说就是检查当前事务lock-interval起始点(last_committed)是否大于所有正在执行事务的lock-interval终止点中最小的那个，如果是则需要等待，否则则可以并行执行。
 
 worker线程的调用关系为：
 
@@ -139,7 +182,7 @@ slave_worker_exec_job_group --> slave_worker_exec_event(while loop to pop job) -
 
 ```
 
-调用关系中有提到gaq等，这是coordinator和workers之间通信的变量，主要相关的一些类包括：
+调用关系中有提到gaq和CGEP等，这是coordinator和workers之间通信的变量，主要相关的一些类包括：
 
 ```
 class Relay_log_info: public Rpl_info //记录coordinator线程状态
@@ -173,19 +216,20 @@ typedef struct st_slave_job_group //每个事务一个group，记录当前事务
 ```
 
 coordinator和worker的交互流程为：
-* 对一个事务开始的日志event，包括BEGIN和Gtid_log_event，函数get_slave_worker会构建一个Slave_job_group用来表示当前事务，并加入到Relay_log_info的gaq中；
-* 同样在get_slave_worker中，对于暂时不能确定能否下发到worker的事务，如上所述的刚读取到BEGIN或Gtid_log_event，将它们加入到Relay_log_info.curr_group_da中；
-* 当后续的日志event在get_slave_worker中判断可以下发，并且返回相应的worker指针后（从apply_event返回后），coordinator会调用append_job_items先将之前存放在Relay_log_info.curr_group_da中的Slave_job_item添加到相应的worker的Slave_worker.jobs队列中，然后再将当前日志event添加到该jobs队列中，worker线程会从jobs队列读取并回放日志；
+* 当读取到一个表示事务开始的日志event，包括BEGIN和Gtid_log_event，函数get_slave_worker会构建一个Slave_job_group用来表示当前事务，并加入到Relay_log_info中gaq的队尾；
+* 同样在get_slave_worker中，对于暂时不能确定能否下发到worker的事务，如刚读取到BEGIN或Gtid_log_event，将它们加入到Relay_log_info.curr_group_da中；
+* 读取后续的日志event，如果在get_slave_worker中判断为当前事务可以下发，并且返回相应的worker指针后(从apply_event返回后)，coordinator会调用append_job_items先将之前存放在Relay_log_info.curr_group_da中的Slave_job_item添加到相应的worker的Slave_worker.jobs队列中，然后再将当前日志event添加到该jobs队列中，worker线程会从jobs队列读取并回放日志；
 * 当worker执行完当前事务后，会把Relay_log_info.gaq中该事务对应的Slave_job_group里的done标记为真；
-* coordinator会调用函数mts_checkpoint_routune定期做“checkpoint”操作，将Relay_log_info.gaq中已经执行结束的事务移出队列，移出方式为从队列头开始检查，如果done为真则移出，否则停止扫描，并标记Low Water Mark为移出的最大编号事务；函数调用为：
+* coordinator会调用函数mts_checkpoint_routune定期做“checkpoint”操作，将Relay_log_info.gaq中已经执行结束的事务移出队列，移除方式为从队列头开始检查，如果done为真则移出，否则停止扫描，并标记Low Water Mark为移出的事务中最大的sequence_number(lock-interval终止点)；函数调用为：
 
 ```
 mts_checkpoint_routine --> check if needed //检查距离上次checkpoint是否足够时间和执行了足够多事务
                        |__ gaq->move_queue_head(remove done Slave_job_group and update lwm)
-                       |__ flush_info
 ```
 
-基于schema的并行复制和上述介绍的代码实现是耦合在一起的，不过在get_slave_worker中是通过日志event涉及的schema对象获取worker（函数实现为map_db_to_worker），并将db到worker的映射关系保存在coordinator的一个hash表中(Relay_log_info.mapping_db_to_worker)，hash entry的结构为：
+额外说明的一点是，5.7同时支持基于schema和基于lock-interval的并行复制，由参数slave_parallel_type控制，当为DATABASE时，启用基于schema的机制，当为LOGICAL_CLOCK时启用基于lock-interval的机制。
+
+基于schema的并行复制实现和上述介绍的代码是耦合在一起的，不过在get_slave_worker中是通过日志event涉及的schema对象获取worker（函数实现为map_db_to_worker），并将db到worker的映射关系保存在coordinator的一个hash表中(Relay_log_info.mapping_db_to_worker)，hash entry的结构为：
 
 ```
 typedef struct st_db_worker_hash_entry
@@ -196,5 +240,6 @@ typedef struct st_db_worker_hash_entry
 } db_worker_hash_entry
 ```
 
-## 5. 总结
-5.7实现了基于主库binlog组提交分组信息的并行复制，去除了对于schema的限制，简化了coordinator线程分组逻辑。
+## 7. 总结
+
+本文介绍了binlog组提交，以及并行复制的三种方式：基于schema的方式，基于commit-parent的方式，以及基于lock-interval的方式。
