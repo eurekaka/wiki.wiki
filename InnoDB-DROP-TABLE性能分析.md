@@ -4,7 +4,14 @@
 ### 2. 已知的瓶颈
 Percona曾经在MySQL官方5.5.23之前的版本中遇到过这个问题(https://www.percona.com/blog/2011/02/03/performance-problem-with-innodb-and-drop-table/ )，并且提供了一种叫Percona Lazy Drop的补丁(http://mysql.taobao.org/monthly/2016/01/07/ )。简单来说，他们认为这个问题的瓶颈在CPU。在删除一个有独立表空间的大表时，需要对buffer pool中所有和这个表空间有关的数据页做清理工作，包括从AHI，flush list和LRU list上移除，而在这个清理过程中，会一直持有buffer pool的mutex。如果buffer pool配置特别大，比如500 GB大小，持有这个mutex的事件会较长，导致其他连接被阻塞住，从而导致系统性能的下降。Percona Lazy Drop就是在清理buffer pool这里做了优化，尽量短时间和小粒度的持有mutex。
 
-MySQL官方在5.5.23版本中也实现了一个lazy drop的功能，但和Percona的实现方式不一样：在移除flush list时，会有一个条件判断，如果已经处理了超过一定数量的page，会强制释放当前持有的buffer pool mutex和flush list mutex，并且让出CPU，过一会儿再重新拿回锁继续清理flush list；对于LRU list，则不做处理，因为当这个表被删除后，这些数据页最终会在LRU算法调度下被回收。
+MySQL官方在5.5.23版本中也实现了一个lazy drop的功能，但和Percona的实现方式不一样：在移除flush list时，会有一个条件判断，如果已经处理了超过一定数量的page，会强制释放当前持有的buffer pool mutex和flush list mutex，并且让出CPU，过一会儿再重新拿回锁继续清理flush list；对于LRU list，则不做处理，因为当这个表被删除后，这些数据页最终会在LRU算法调度下被回收。相关的函数调用图为：
+```
+buf_LRU_flush_or_remove_pages(BUF_REMOVE_FLUSH_NO_WRITE) --> buf_LRU_remove_pages --> buf_flush_dirty_pages --> buf_pool_mutex_enter
+                                                                                                            |__ buf_flush_or_remove_pages --> buf_flush_list_mutex_enter
+                                                                                                            |                             |__ buf_flush_try_yield
+                                                                                                            |                             |__ buf_flush_list_mutex_exit
+                                                                                                            |__ buf_pool_mutex_exit
+```
 
 Percona在后续版本中移植了MySQL官方5.5.23中的lazy drop，并且移除了自己之前实现的Percona Lazy Drop方案。
 
@@ -23,7 +30,13 @@ Percona在后续版本中移植了MySQL官方5.5.23中的lazy drop，并且移�
 
 DROP TABLE的源代码调用关系大致为：
 ```
-aaa
+row_drop_table_for_mysql --> row_mysql_lock_data_dictionary
+                         |__ trx_start_for_ddl
+                         |__ clean up data dictionary
+                         |__ row_drop_table_from_cache
+                         |__ row_drop_single_table_tablespace --> fil_delete_tablespace --> buf_LRU_flush_or_remove_pages
+                         |                                                              |__ os_file_delete --> unlink
+                         |__ row_mysql_unlock_data_dictionary
 ```
 
 ### 4. 解决方案
