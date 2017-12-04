@@ -26,7 +26,12 @@ Percona在后续版本中移植了MySQL官方5.5.23中的lazy drop，并且移�
 * 提交innodb事务
 * 释放dict_sys->mutex
 
-这个过程表明，删除ibd文件时是持有dict_sys->mutex的，如果文件大小很大，比如50GB以上，unlink操作会比较耗时，dict_sys->mutex会较长时间被当前连接持有，此时，并发的其他DROP TABLE会阻塞在dict_sys->mutex上，更糟糕的是，并发的被阻塞的DROP TABLE会持有所有的table cache lock，因为它是在清理table cache中和该表相关的数据时被dict_sys->mutex阻塞的，于是，会导致接下来的几乎所有语句都阻塞在table cache lock上，从show processlist结果上看，就表现为SELECT和DML语句状态是"Opening tables"，而DROP TABLE语句状态为"Checking permissions"。
+这个过程表明，删除ibd文件时是持有dict_sys->mutex的，如果文件大小很大，比如50GB以上，unlink操作会比较耗时，dict_sys->mutex会较长时间被当前连接持有，此时，并发的其他DROP TABLE会阻塞在dict_sys->mutex上，更糟糕的是，并发的被阻塞的DROP TABLE会持有所有的table cache lock，因为它是在清理table cache中和该表相关的数据时被dict_sys->mutex阻塞的，于是，会导致接下来的几乎所有语句都阻塞在table cache lock上，从show processlist结果上看，就表现为SELECT和DML语句状态是"Opening tables"，而DROP TABLE语句状态为"Checking permissions"。被阻塞的DROP TABLE语句(持有所有table cache lock)的相关函数调用为：
+```
+mysql_execute_command --> mysql_rm_table --> tdc_remove_table --> table_cache_manager.lock_all_and_tdc
+                                                              |__ Table_cache_manager::free_table --> intern_close_table --> closefrm --> ha_innobase::close --> row_prebuilt_free --> dict_table_close --> mutex_enter(&dict_sys->mutex)
+                                                              |__ table_cache_manager.unlock_all_and_tdc
+```
 
 DROP TABLE的源代码调用关系大致为：
 ```
