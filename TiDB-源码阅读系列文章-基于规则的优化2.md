@@ -107,6 +107,8 @@ select * from t1 where t1.a > (select t2.a from t2 where t2.b > t1.b limit 1);
     select *, (select sum(t2.b) from t2 where t2.a = t1.pk) from t1;
     ```
     最初生成的 logical plan tree 片段会如下：
+	
+	![avatar](./1.png)
 
     将聚合提升到 `LogicalApply` 后的 plan tree 片段会是：
 
