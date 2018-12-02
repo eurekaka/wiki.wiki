@@ -131,3 +131,6 @@ select * from t1 where t1.a > (select t2.a from t2 where t2.b > t1.b limit 1);
     注意 `LogicalAggregation` 的 `Group By` 新加了 `t2.a` 。
 
     进而在去关联后会变为：
+
+## 总结
+这是基于规则优化的第二篇，后续还将介绍更多逻辑优化规则：聚合下推， `TopN` 下推和 `join reorder` 。
