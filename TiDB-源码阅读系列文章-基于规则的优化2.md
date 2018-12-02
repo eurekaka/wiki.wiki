@@ -100,9 +100,37 @@ select * from t1 where t1.a > (select t2.a from t2 where t2.b > t1.b limit 1);
   select *, (select t2.a from t2 where t2.pk = t1.a) from t1;
   ```
   因为子查询出现在 projection field 里，所以在处理子查询时会对其生成的 plan tree 在根节点上加一个 `LogicalMaxOneRow` 限制最多产生一行记录，如果在执行时发现下层输出多于一行记录，则会报错。在这个例子中，子查询的 filter 条件是  `t2` 表主键上的等值条件，所以子查询肯定最多只会输出一行记录，而这个信息在“构建节点属性”这一步时会被发掘出来并记录在算子节点的 `MaxOneRow` 属性中，所以这里的 `LogicalMaxOneRow` 节点实际上是冗余的，于是可以从子树中移除，然后再递归地对子树提升相关列；
-* 如果 inner plan 的根节点是 `LogicalProjection` ，则首先将这个投影算子从子树中移除，再根据 `LogicalApply` 的 join 类型判断是否需要在 `LogicalApply` 之上再加上一个 `LogicalProjection` ，具体来说是：对于非 semi-join 这一类的连接，inner plan 的输出列会保留在 `LogicalApply` 的结果中，所以这个投影操作需要保留。最后，再递归地对删除投影算子后的子树提升相关列。
+* 如果 inner plan 的根节点是 `LogicalProjection` ，则首先将这个投影算子从子树中移除，再根据 `LogicalApply` 的 join 类型判断是否需要在 `LogicalApply` 之上再加上一个 `LogicalProjection` ，具体来说是：对于非 semi-join 这一类的连接，inner plan 的输出列会保留在 `LogicalApply` 的结果中，所以这个投影操作需要保留，反之则不需要。最后，再递归地对删除投影算子后的子树提升相关列。
 * 如果 inner plan 的根节点是 `LogicalAggregation` ：
-  * 首先会检查这个聚合算子是否可以被提升到 `LogicalApply` 之上。
-  * 对于不能提升的聚合算子，再检查 `LogicalAggregation` 的子节点是否为 `LogicalSelection` 算子。
+  * 首先会检查这个聚合算子是否可以被提升到 `LogicalApply` 之上再执行。比如对于查询：
+    ```
+    select *, (select sum(t2.b) from t2 where t2.a = t1.pk) from t1;
+    ```
+    最初生成的 logical plan tree 片段会如下：
+
+    将聚合提升到 `LogicalApply` 后的 plan tree 片段会是：
+
+    去关联后最终生成的 plan tree 片段会是：
+
+    聚合提升有很多限定条件：
+    * `LogicalApply` 的 join 类型必须是 inner join 或者 left outer join 。 `LogicalApply` 是根据相关子查询生成的，只可能有 3 种 join 类型，第三种是 semi join ，具体可以参考 `expression_rewriter.go` ，限于篇幅在此就不对此做展开了。对于 semi join 类型的 `LogicalApply` ，因为 inner plan 的输出列不会出现在连接的结果中，所以无法将聚合提升到 `LogicalApply` 之上。
+    * `LogicalApply` 本身不能包含 join condition 。以上面给出的查询为例，可以看到聚合提升后会将子查询中包含相关列的 filter 条件添加到 `LogicalApply` 的 join condition 中，如果 `LogicalApply` 本身存在 join condition ，那么聚合提升后聚合算子的输入（连接算子的输出）就会和在子查询中时聚合算子的输入不同，导致聚合算子结果不正确。
+    * 子查询中用到的相关列在 outer plan 输出里具有 `unique` 属性。以上面查询为例，如果 `t1.pk` 不满足唯一性，假设 `t1` 有两条记录满足 `t1.pk = 1` ， `t2` 表只有一条记录 `t2.a = 1, t2.b = 2` ，那么该查询会输出两行相同的 `sum(t2.b)= 2` ，但对于聚合提升后的 plan tree ，则会生成错误的一行 `sum(t2.b) = 4` 。当 `t1.pk` 满足唯一性后，每一行 outer plan 的记录都对应连接结果中的一个分组，所以其聚合结果会和在子查询中的聚合结果一致。
+    * 聚合函数必须满足当输入为 `null` 时输出结果也一定是 `null` 。这是为了在子查询中没有匹配结果的特殊情况下维持正确性，以上面查询为例，当 `t2` 表没有任何记录满足 `t2.a = t1.pk` 时，子查询中不管是什么聚合函数都会返回 `null` 结果，为了保留这种特殊情况，在聚合提升的同时， `LogicalApply` 的 join 类型会被强制改为 left outer join ，所以在这种没有匹配的情况下， `LogicalApply` 输出结果中 inner plan 部分会是 `null` ，而这个 `null` 会作为新添加的聚合算子的输入，为了提升前结果一致，其结果也必须是 `null` 。
+
+    将聚合提升后会再递归地对子树提升相关列。
+    
+  * 对于根据上述条件判定不能提升的聚合算子，再检查 `LogicalAggregation` 的子节点是否为 `LogicalSelection` 算子，并将其 filter 条件添加到 `LogicalApply` 的 join condition 中，这种情况下 `LogicalAggregation` 依然会被保留，但会将 filter 条件中涉及的 inner 表的列添加到聚合算子的 `Group By` 中。比如对于查询：
+    ```
+    select *, (select count(*) from t2 where t2.a = t1.a) from t1;
+    ```
+    其生成的最初的 plan tree 片段会是：
+
+    因为聚合函数是 `count(*)` ，不满足当输入为 `null` 时输出为 `null` 的条件，所以它不能被提升到 `LogicalApply` 之上，但它可以被改写成：
+
+    注意 `LogicalAggregation` 中的 `Group By` 中新加了 `t2.a` 。
+    进而在去关联后会变为：
+
+
 
 画图
