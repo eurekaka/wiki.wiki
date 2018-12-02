@@ -63,7 +63,7 @@ select * from t1 where t1.a > (select t2.a from t2 limit 1);
 select * from t1 where t1.a > (select t2.a from t2 where t2.b > t1.b limit 1);
 ```
 对于非相关子查询， TiDB 会在 `expressionRewriter` 的逻辑中做两类操作：
-* 将子查询展开，即直接执行子查询并获得结果，再改写原本的包含子查询的表达式；比如上述的非相关子查询，如果其返回的结果为 `1` ，那么真个查询会被改写为：
+* 将子查询展开，即直接执行子查询并获得结果，再改写原本的包含子查询的表达式；比如上述的非相关子查询，如果其返回的结果为 `1` ，那么整个查询会被改写为：
   ```
   select * from t1 where t1.a > 1;
   ```
@@ -80,7 +80,29 @@ select * from t1 where t1.a > (select t2.a from t2 where t2.b > t1.b limit 1);
   ```
   select t1.* from t1 inner join t2 on t1.a = t2.a;
   ```
-  这里选择转化为 inner join 而不是展开子查询的原因是：子查询的结果集可能会很大，展开子查询需要将结果从 TiKV 都拉取到 TiDB 中，如果转化为上述的 inner join ，在选择 join 实现方式的时候可以考虑 `IndexLookUpJoin` ，那么对于 `t1` 表的每行数据，只需要根据 `t2.a` 的索引从 `TiKV` 返回一条数据到 `TiDB`。注意这个转化并的结果不一定比展开子查询更好，具体情况会受 `t2` 数据的影响，所以现在有参数控制这个转化是否打开。
+  这里选择转化为 inner join 而不是展开子查询的原因是：子查询的结果集可能会很大，展开子查询需要将结果从 TiKV 都拉取到 TiDB 中，如果转化为上述的 inner join ，在选择 join 实现方式的时候可以考虑 `IndexLookUpJoin` ，那么对于 `t1` 表的每行数据，只需要根据 `t2.a` 的索引从 `TiKV` 返回一条数据到 `TiDB`。注意这个转化的结果不一定会比展开子查询更好，具体情况会受 `t2` 数据的影响，所以现在有参数控制这个转化是否打开，详细的代码可以参考 `expression_rewriter.go` 中的 `handleInSubquery` 函数。
 
-对于相关子查询，TiDB 会在 `expressionRewriter` 中将其转化为 `LogicalApply` 。
+对于相关子查询，TiDB 会在 `expressionRewriter` 中将整个包含相关子查询的表达式转化为 `LogicalApply` 算子。 `LogicalApply` 算子是一类特殊的 `LogicalJoin` ，特殊之处体现在执行逻辑上：对于 outer plan 返回的每一行记录，取出相关列的具体值传递给子查询，再执行根据相关子查询生成的 inner plan ，即 `LogicalApply` 在执行时只能选择类似 `Nested-Loop Join` 的方式，而普通的 `LogicalJoin` 则可以根据物理优化的代价模型选择最合适的执行方式，包括 `HashJoin` ， `MergeJoin` 和 `IndexLookUpJoin` ，后者生成的物理执行计划理论上一定会比前者更优。
+
+去关联这一步就是试图将 `LogicalApply` 转化为等价的 `LogicalJoin` ，其核心思想是将 `LogicalApply` 的 inner plan 中包含相关列的那些逻辑提升到 `LogicalApply` 之中或之上，在提升后如果 inner plan 中不再包含任何的相关列，即不再引用任何 outer plan 中的列，那么 `LogicalApply` 就会被转换为普通的 `LogicalJoin` 。
+
+具体的算子提升方式是：
+* 如果 inner plan 的根节点是 `LogicalSelection` ，将其 filter 条件添加到 `LogicalApply` 的 join condition 中，然后将 `LogicalSelection` 从子树中删除，再递归地对子树提升相关列；一个例子是：
+  ```
+  select * from t1 where t1.a in (select t2.a from t2 where t2.b = t1.b);
+  ```
+  会被改写成类似下面这个查询：
+  ```
+  select * from t1 semi join t2 on t1.a = t2.a and t2.b = t1.b;
+  ```
+* 如果 inner plan 的根节点是 `LogicalMaxOneRow` ，即要求子查询最多输出一行记录，比如这个例子：
+  ```
+  select *, (select t2.a from t2 where t2.pk = t1.a) from t1;
+  ```
+  因为子查询出现在 projection field 里，所以在处理子查询时会对其生成的 plan tree 在根节点上加一个 `LogicalMaxOneRow` 限制最多产生一行记录，如果在执行时发现下层输出多于一行记录，则会报错。在这个例子中，子查询的 filter 条件是  `t2` 表主键上的等值条件，所以子查询肯定最多只会输出一行记录，而这个信息在“构建节点属性”这一步时会被发掘出来并记录在算子节点的 `MaxOneRow` 属性中，所以这里的 `LogicalMaxOneRow` 节点实际上是冗余的，于是可以从子树中移除，然后再递归地对子树提升相关列；
+* 如果 inner plan 的根节点是 `LogicalProjection` ，则首先将这个投影算子从子树中移除，再根据 `LogicalApply` 的 join 类型判断是否需要在 `LogicalApply` 之上再加上一个 `LogicalProjection` ，具体来说是：对于非 semi-join 这一类的连接，inner plan 的输出列会保留在 `LogicalApply` 的结果中，所以这个投影操作需要保留。最后，再递归地对删除投影算子后的子树提升相关列。
+* 如果 inner plan 的根节点是 `LogicalAggregation` ：
+  * 首先会检查这个聚合算子是否可以被提升到 `LogicalApply` 之上。
+  * 对于不能提升的聚合算子，再检查 `LogicalAggregation` 的子节点是否为 `LogicalSelection` 算子。
+
 画图
