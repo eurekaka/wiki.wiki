@@ -1,0 +1,86 @@
+在 [基于规则的优化](https://pingcap.com/blog-cn/tidb-source-code-reading-7/) 一文中，我们介绍了几种 TiDB 中的逻辑优化规则，包括：列剪裁，最大最小消除，投影消除，谓词下推和构建节点属性，本篇将继续介绍更多的优化规则。
+
+## 聚合消除
+聚合消除会检查 SQL 查询中 `Group By` 语句所使用的列是否具有 `unique` 的属性，如果满足，则会将 `LogicalAggregation` 算子替换为 `LogicalProjection` 。这里的逻辑是当聚合函数按照具有 `unique` 属性的一列或多列分组时，下层算子输出的每一行都是一个单独的分组，这时就可以将聚合函数展开成具体的列或者内置的普通函数表达式。一个可以将聚合函数展开成列的查询：
+```
+select max(a) from t group by t.pk;
+```
+会被改写成：
+```
+select a from t;
+```
+一个可以将聚合函数展开为内置函数的查询：
+```
+select count(a) from t group by t.pk;
+```
+会被改写成：
+```
+select if(isnull(a), 0, 1) from t;
+```
+这里其实还可以做进一步的优化：如果列 `a` 上具有 `Not Null` 的 flag ，那么可以将 `if(isnull(a), 0, 1)` 直接替换为常量 `1` （目前代码中还没这个优化）。
+
+对于大部分聚合函数，参数的类型和返回结果的类型一般是不同的，所以在展开聚合函数的时候会在参数列上构造 `cast` 函数，展开后的表达式会放在作为替换聚合算子的 `LogicalAggregation` 中。
+
+如何知道 `Group By` 使用的列是否满足 `unique` 属性呢？尤其是当聚合算子的下层算子不是 `DataSource` 的时候。在 [基于规则的优化](https://pingcap.com/blog-cn/tidb-source-code-reading-7/) 一文中的“构建节点属性”章节提到，每个算子节点会维护这样一个信息：当前算子的输出会按照哪一列或者哪几列满足 `unique` 属性，所以在聚合消除中，可以通过查看下层算子的这个信息，再结合 `Group By` 用到的列判断当前聚合算子是否可以消除。
+
+## 外连接消除
+不同于 [基于规则的优化](https://pingcap.com/blog-cn/tidb-source-code-reading-7/) 一文中“谓词下推”章节提到的将外连接转换为内连接，这里外连接消除指的是将整个连接从查询中移除。
+
+外连接消除需要满足一定条件：
+* 条件 1 : `LogicalJoin` 算子的父亲算子只会用到 `LogicalJoin` 的 `outer child` 的列；
+* 条件 2 :
+  * 条件 2.1 : `LogicalJoin` 中的 `join key` 在 `inner child` 上满足 `unique` 属性；
+  * 条件 2.2 : `LogicalJoin` 算子的父亲算子只会用到 `LogicalJoin` 的 `outer child` 的 `distinct` 列；
+
+条件 1 和条件 2 必须同时满足，但条件 2.1 和条件 2.2 只需满足一条即可。
+满足条件 1 和 条件 2.1 的一个例子是：
+```
+select t1.a from t1 left join t2 on t1.pk = t2.pk;
+```
+可以被改写成：
+```
+select t1.a from t1;
+```
+满足条件 1 和条件 2.2 的一个例子是：
+```
+select distinct(t1.a) from t1 left join t2 on t2.b = t2.b;
+```
+可以被改写成：
+```
+select distinct(t1.a) from t1;
+```
+
+这里的逻辑是：对于外连接， outer 表的每一行肯定会在连接的结果集里出现一次或多次，当 outer 表的行不能找到匹配时，或者只能找到一行匹配时，这行 outer 表记录在连接结果中只出现一次；当 outer 表的行找到多行匹配时，它在连接结果中出现多次；那么如果 inner 表按照 `join key` 满足 `unique` 属性，就不可能存在 outer 表的行能够找到多行匹配，所以这时 outer 表的每一行都会且仅会在连接结果中出现一次，而且上层算子只需要 outer 表的数据，那么外连接可以直接从查询中被去除掉。同理就可以很容易理解当上层算子只需要 outer 表的 `distinct` 数据时，外连接也可以被消除。
+
+## 去关联
+去关联这个优化规则稍微复杂一点。首先介绍下 TiDB 对于子查询的处理。
+
+子查询分为非相关子查询和相关子查询，比如：
+```
+-- 非相关子查询
+select * from t1 where t1.a > (select t2.a from t2 limit 1);
+-- 相关子查询
+select * from t1 where t1.a > (select t2.a from t2 where t2.b > t1.b limit 1);
+```
+对于非相关子查询， TiDB 会在 `expressionRewriter` 的逻辑中做两类操作：
+* 将子查询展开，即直接执行子查询并获得结果，再改写原本的包含子查询的表达式；比如上述的非相关子查询，如果其返回的结果为 `1` ，那么真个查询会被改写为：
+  ```
+  select * from t1 where t1.a > 1;
+  ```
+  详细的代码可以参考 `expression_rewriter.go` 中的 `handleScalarSubquery` 和 `handleExistSubquery` 函数。
+* 对于 `IN (subquery)` 这种查询，比如：
+  ```
+  select * from t1 where t1.a in (select t2.a from t2);
+  ```
+  会被改写成：
+  ```
+  select t1.* from t1 inner join (select distinct(t2.a) as a from t2) as sub on t1.a = sub.a;
+  ```
+  如果 `t2.a` 满足 `unique` 属性，根据上面介绍的聚合消除，查询会被进一步改写成：
+  ```
+  select t1.* from t1 inner join t2 on t1.a = t2.a;
+  ```
+  这里选择转化为 inner join 而不是展开子查询的原因是：子查询的结果集可能会很大，展开子查询需要将结果从 TiKV 都拉取到 TiDB 中，如果转化为上述的 inner join ，在选择 join 实现方式的时候可以考虑 `IndexLookUpJoin` ，那么对于 `t1` 表的每行数据，只需要根据 `t2.a` 的索引从 `TiKV` 返回一条数据到 `TiDB`。注意这个转化并的结果不一定比展开子查询更好，具体情况会受 `t2` 数据的影响，所以现在有参数控制这个转化是否打开。
+
+
+画图
