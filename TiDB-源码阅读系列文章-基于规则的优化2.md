@@ -126,11 +126,8 @@ select * from t1 where t1.a > (select t2.a from t2 where t2.b > t1.b limit 1);
     ```
     其生成的最初的 plan tree 片段会是：
 
-    因为聚合函数是 `count(*)` ，不满足当输入为 `null` 时输出为 `null` 的条件，所以它不能被提升到 `LogicalApply` 之上，但它可以被改写成：
+    因为聚合函数是 `count(*)` ，不满足当输入为 `null` 时输出也为 `null` 的条件，所以它不能被提升到 `LogicalApply` 之上，但它可以被改写成：
 
-    注意 `LogicalAggregation` 中的 `Group By` 中新加了 `t2.a` 。
+    注意 `LogicalAggregation` 的 `Group By` 新加了 `t2.a` 。
+
     进而在去关联后会变为：
-
-
-
-画图
