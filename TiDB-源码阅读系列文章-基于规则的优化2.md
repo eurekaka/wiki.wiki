@@ -82,5 +82,5 @@ select * from t1 where t1.a > (select t2.a from t2 where t2.b > t1.b limit 1);
   ```
   这里选择转化为 inner join 而不是展开子查询的原因是：子查询的结果集可能会很大，展开子查询需要将结果从 TiKV 都拉取到 TiDB 中，如果转化为上述的 inner join ，在选择 join 实现方式的时候可以考虑 `IndexLookUpJoin` ，那么对于 `t1` 表的每行数据，只需要根据 `t2.a` 的索引从 `TiKV` 返回一条数据到 `TiDB`。注意这个转化并的结果不一定比展开子查询更好，具体情况会受 `t2` 数据的影响，所以现在有参数控制这个转化是否打开。
 
-
+对于相关子查询，TiDB 会在 `expressionRewriter` 中将其转化为 `LogicalApply` 。
 画图
