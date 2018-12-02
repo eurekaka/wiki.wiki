@@ -112,7 +112,11 @@ select * from t1 where t1.a > (select t2.a from t2 where t2.b > t1.b limit 1);
 
     将聚合提升到 `LogicalApply` 后的 plan tree 片段会是：
 
+	![avatar](./pics/2.png)
+
     去关联后最终生成的 plan tree 片段会是：
+
+	![avatar](./pics/3.png)
 
     聚合提升有很多限定条件：
     * `LogicalApply` 的 join 类型必须是 inner join 或者 left outer join 。 `LogicalApply` 是根据相关子查询生成的，只可能有 3 种 join 类型，第三种是 semi join ，具体可以参考 `expression_rewriter.go` ，限于篇幅在此就不对此做展开了。对于 semi join 类型的 `LogicalApply` ，因为 inner plan 的输出列不会出现在连接的结果中，所以无法将聚合提升到 `LogicalApply` 之上。
@@ -128,11 +132,17 @@ select * from t1 where t1.a > (select t2.a from t2 where t2.b > t1.b limit 1);
     ```
     其生成的最初的 plan tree 片段会是：
 
+	![avatar](./pics/4.png)
+
     因为聚合函数是 `count(*)` ，不满足当输入为 `null` 时输出也为 `null` 的条件，所以它不能被提升到 `LogicalApply` 之上，但它可以被改写成：
+
+	![avatar](./pics/5.png)
 
     注意 `LogicalAggregation` 的 `Group By` 新加了 `t2.a` 。
 
     进而在去关联后会变为：
+
+	![avatar](./pics/6.png)
 
 ## 总结
 这是基于规则优化的第二篇，后续还将介绍更多逻辑优化规则：聚合下推， `TopN` 下推和 `join reorder` 。
